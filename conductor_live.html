@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Conductor Live</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; padding: 16px; background: #f0f0f0; }
+    .container { display: flex; gap: 16px; flex-wrap: wrap; }
+    .video-container { position: relative; border: 1px solid #ccc; background: black; width: 640px; height: 480px; }
+    video { position: absolute; top: 0; left: 0; width: 100%; height: 100%; transform: scaleX(-1); } /* Mirror video */
+    canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; transform: scaleX(-1); } /* Mirror canvas to match video */
+    .controls { flex: 1; min-width: 300px; background: white; padding: 16px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+    .control-group { margin-bottom: 16px; }
+    .control-group label { display: block; margin-bottom: 4px; font-weight: 500; }
+    .control-row { display: flex; align-items: center; gap: 8px; }
+    input[type="range"] { flex: 1; }
+    .value-display { width: 50px; text-align: right; font-variant-numeric: tabular-nums; }
+    #bpmDisplay { font-size: 24px; font-weight: bold; color: #007acc; margin-top: 16px; }
+    #debugLog { width: 100%; height: 150px; font-family: monospace; font-size: 12px; margin-top: 16px; resize: vertical; }
+  </style>
+  <!-- MediaPipe Dependencies -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js" crossorigin="anonymous"></script>
+
+</head>
+<body>
+
+<div class="container">
+  <div class="video-container">
+    <video id="input_video"></video>
+    <canvas id="output_canvas" width="640" height="480"></canvas>
+  </div>
+
+  <div class="controls">
+    <h2>Live Controls</h2>
+    
+    <div class="control-group">
+      <div class="control-row">
+        <label title="Min turn angle to count as beat">Angle Threshold</label>
+        <input id="angleThr" type="range" min="10" max="120" step="5" value="70">
+        <span id="angleThrVal" class="value-display">70°</span>
+      </div>
+    </div>
+
+    <div class="control-group">
+      <div class="control-row">
+        <label title="Min time gap between beats">Min Gap</label>
+        <input id="minGap" type="range" min="100" max="1000" step="50" value="300">
+        <span id="minGapVal" class="value-display">300ms</span>
+      </div>
+    </div>
+
+    <div class="control-group">
+      <div class="control-row">
+        <label title="Min distance between beats">Min Dist</label>
+        <input id="minDist" type="range" min="0" max="200" step="10" value="50">
+        <span id="minDistVal" class="value-display">50px</span>
+      </div>
+    </div>
+
+    <div class="control-group">
+      <div class="control-row">
+        <label title="Smoothing window size">Smoothing</label>
+        <input id="smoothWin" type="range" min="1" max="20" step="1" value="3">
+        <span id="smoothWinVal" class="value-display">3</span>
+      </div>
+    </div>
+
+    <div class="control-group">
+      <div class="control-row">
+        <label title="Analysis Window (frames)">Analysis Win</label>
+        <input id="vecWin" type="range" min="1" max="20" step="1" value="5">
+        <span id="vecWinVal" class="value-display">5</span>
+      </div>
+    </div>
+
+    <div class="control-group">
+        <label>
+            <input type="checkbox" id="showSkeleton" checked> Show Skeleton
+        </label>
+        <label>
+            <input type="checkbox" id="showTrail" checked> Show Trail
+        </label>
+    </div>
+
+    <div id="bpmDisplay">BPM: --</div>
+    <textarea id="debugLog" placeholder="Logs will appear here..." readonly></textarea>
+  </div>
+</div>
+<script type="text/javascript" src="https://cdnjs.buymeacoffee.com/1.0.0/button.prod.min.js" 
+        data-name="bmc-button" data-slug="maxchanhi" data-color="#FFDD00" data-emoji=""  
+        data-font="Lato" data-text="Support me @maxchan" data-outline-color="#000000" data-font-color="#000000" 
+        data-coffee-color="#ffffff" >
+</script>
+
+<script>
+const videoElement = document.getElementById('input_video');
+const canvasElement = document.getElementById('output_canvas');
+const canvasCtx = canvasElement.getContext('2d');
+const bpmDisplay = document.getElementById('bpmDisplay');
+const debugLog = document.getElementById('debugLog');
+
+// Controls
+const angleThrInput = document.getElementById('angleThr');
+const minGapInput = document.getElementById('minGap');
+const minDistInput = document.getElementById('minDist');
+const smoothWinInput = document.getElementById('smoothWin');
+const vecWinInput = document.getElementById('vecWin');
+
+function setupSlider(input, display, unit) {
+    input.addEventListener('input', () => {
+        display.textContent = input.value + unit;
+    });
+}
+setupSlider(angleThrInput, document.getElementById('angleThrVal'), '°');
+setupSlider(minGapInput, document.getElementById('minGapVal'), 'ms');
+setupSlider(minDistInput, document.getElementById('minDistVal'), 'px');
+setupSlider(smoothWinInput, document.getElementById('smoothWinVal'), '');
+setupSlider(vecWinInput, document.getElementById('vecWinVal'), '');
+
+// State
+let frameBuffer = []; // Store recent frames for analysis
+const BUFFER_SIZE = 100; // Keep last N frames
+let beats = []; // Store detected beats
+let lastBeatTime = 0;
+
+function log(msg) {
+    debugLog.value += msg + '\n';
+    debugLog.scrollTop = debugLog.scrollHeight;
+}
+
+// Helper functions (ported from wrist_playback.html)
+function smooth(arr, win) {
+    if (win < 2) return arr.slice();
+    const res = [];
+    for (let i = 0; i < arr.length; i++) {
+        let sum = 0, count = 0;
+        for (let j = Math.max(0, i - Math.floor(win / 2)); j < Math.min(arr.length, i + Math.ceil(win / 2)); j++) {
+            sum += arr[j];
+            count++;
+        }
+        res.push(sum / count);
+    }
+    return res;
+}
+
+function angleBetween(vx1, vy1, vx2, vy2) {
+    const mag1 = Math.hypot(vx1, vy1);
+    const mag2 = Math.hypot(vx2, vy2);
+    if (mag1 < 1e-6 || mag2 < 1e-6) return 0;
+    const dot = vx1 * vx2 + vy1 * vy2;
+    return Math.acos(Math.max(-1, Math.min(1, dot / (mag1 * mag2))));
+}
+
+function onResults(results) {
+    // 1. Draw Video & Skeleton
+    canvasCtx.save();
+    canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+    
+    // We don't draw the video image onto canvas because the <video> element is behind it.
+    // But we need to clear rect to see through to video? 
+    // Actually, standard MediaPipe demo draws the image. Let's draw it for consistency with "overlay".
+    canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+
+    if (document.getElementById('showSkeleton').checked) {
+        if (results.poseLandmarks) {
+            drawConnectors(canvasCtx, results.poseLandmarks, POSE_CONNECTIONS,
+                            {color: '#00FF00', lineWidth: 2});
+            drawLandmarks(canvasCtx, results.poseLandmarks,
+                            {color: '#FF0000', lineWidth: 1, radius: 3});
+        }
+    }
+
+    // 2. Extract Right Wrist (Index 16)
+    if (results.poseLandmarks) {
+        const landmark = results.poseLandmarks[16];
+        // Visibility check
+        if (landmark.visibility > 0.5) {
+            const x = landmark.x * canvasElement.width;
+            const y = landmark.y * canvasElement.height;
+            const t = Date.now();
+
+            // Add to buffer
+            frameBuffer.push({ x, y, t });
+            if (frameBuffer.length > BUFFER_SIZE) frameBuffer.shift();
+
+            // Draw current wrist position
+            canvasCtx.beginPath();
+            canvasCtx.arc(x, y, 8, 0, 2 * Math.PI);
+            canvasCtx.fillStyle = 'red';
+            canvasCtx.fill();
+
+            // Real-time Beat Detection
+            analyzeRealTime();
+        }
+    }
+
+    // 3. Draw Trail
+    if (document.getElementById('showTrail').checked && frameBuffer.length > 1) {
+        canvasCtx.beginPath();
+        canvasCtx.moveTo(frameBuffer[0].x, frameBuffer[0].y);
+        for (let i = 1; i < frameBuffer.length; i++) {
+            canvasCtx.lineTo(frameBuffer[i].x, frameBuffer[i].y);
+        }
+        canvasCtx.strokeStyle = 'rgba(255, 0, 0, 0.5)';
+        canvasCtx.lineWidth = 2;
+        canvasCtx.stroke();
+    }
+
+    // 4. Draw Beats
+    const now = Date.now();
+    beats = beats.filter(b => now - b.t < 2000); // Keep beats for 2 seconds
+    beats.forEach(b => {
+        canvasCtx.beginPath();
+        canvasCtx.arc(b.x, b.y, 10, 0, 2 * Math.PI);
+        canvasCtx.fillStyle = 'blue';
+        canvasCtx.fill();
+        canvasCtx.strokeStyle = 'white';
+        canvasCtx.lineWidth = 2;
+        canvasCtx.stroke();
+    });
+
+    canvasCtx.restore();
+}
+
+function analyzeRealTime() {
+    // We need enough frames
+    if (frameBuffer.length < 10) return;
+
+    const angleDeg = parseFloat(angleThrInput.value);
+    const minGapMs = parseFloat(minGapInput.value);
+    const minDist = parseFloat(minDistInput.value);
+    const smoothWin = parseInt(smoothWinInput.value);
+    const vecWin = parseInt(vecWinInput.value);
+
+    // We only analyze the recent segment.
+    // To detect a "local minimum" at index i, we need neighbors i-k ... i+k.
+    // And to calculate vectors with window vecWin, we need more context.
+    // Let's analyze the frame at `frameBuffer.length - lookback`
+    // lookback needs to be enough to cover vecWin + local min check (2)
+    
+    const lookback = vecWin + 3; 
+    if (frameBuffer.length <= lookback) return;
+
+    const idx = frameBuffer.length - lookback; // The index we are testing now
+    const f = frameBuffer[idx];
+
+    // Check if we already detected a beat recently (Optimization)
+    if (f.t - lastBeatTime < minGapMs) return;
+
+    // Get window for smoothing
+    // We need to re-smooth a small section or smooth the whole buffer efficiently.
+    // For simplicity in JS, let's just smooth the relevant tail.
+    
+    // Extract arrays
+    const x = frameBuffer.map(p => p.x);
+    const y = frameBuffer.map(p => p.y);
+    const t = frameBuffer.map(p => p.t);
+
+    const xs = smooth(x, smoothWin);
+    const ys = smooth(y, smoothWin);
+
+    // Calculate speed at idx
+    // Need velocity at idx. 
+    // v[i] = (p[i] - p[i-1]) / dt
+    function getSpeed(i) {
+        if (i < 1) return 0;
+        const dt = Math.max(0.001, (t[i] - t[i-1]) / 1000);
+        const vx = (xs[i] - xs[i-1]) / dt;
+        const vy = (ys[i] - ys[i-1]) / dt;
+        return Math.hypot(vx, vy);
+    }
+
+    const sCurrent = getSpeed(idx);
+    
+    // Check Local Minima: s[idx] < s[idx-1] && s[idx] < s[idx+1] ...
+    // Let's check window +/- 2
+    let isLocalMin = true;
+    for (let k = 1; k <= 2; k++) {
+        const sPrev = getSpeed(idx - k);
+        const sNext = getSpeed(idx + k);
+        if (sCurrent > sPrev || sCurrent > sNext) {
+            isLocalMin = false;
+            break;
+        }
+    }
+
+    if (!isLocalMin) return;
+
+    // Calculate Vectors
+    // Incoming: average velocity from idx-vecWin to idx
+    // Outgoing: average velocity from idx to idx+vecWin
+    let vxIn = 0, vyIn = 0;
+    for (let k = 1; k <= vecWin; k++) {
+        const i = idx - k + 1;
+        const dt = Math.max(0.001, (t[i] - t[i-1]) / 1000);
+        vxIn += (xs[i] - xs[i-1]) / dt;
+        vyIn += (ys[i] - ys[i-1]) / dt;
+    }
+    vxIn /= vecWin; vyIn /= vecWin;
+
+    let vxOut = 0, vyOut = 0;
+    for (let k = 1; k <= vecWin; k++) {
+        const i = idx + k;
+        const dt = Math.max(0.001, (t[i] - t[i-1]) / 1000);
+        vxOut += (xs[i] - xs[i-1]) / dt;
+        vyOut += (ys[i] - ys[i-1]) / dt;
+    }
+    vxOut /= vecWin; vyOut /= vecWin;
+
+    const ang = angleBetween(vxIn, vyIn, vxOut, vyOut);
+    const angDeg = ang * 180 / Math.PI;
+
+    if (angDeg > angleDeg) {
+        // Check distance from last beat
+        if (beats.length > 0) {
+            const lastBeat = beats[beats.length - 1];
+            const dist = Math.hypot(xs[idx] - lastBeat.x, ys[idx] - lastBeat.y);
+            if (dist < minDist) {
+                // Rejected (Too close)
+                return;
+            }
+        }
+
+        // CONFIRMED BEAT
+        beats.push({ x: xs[idx], y: ys[idx], t: f.t });
+        lastBeatTime = f.t;
+        
+        log(`Beat: ${angDeg.toFixed(1)}°`);
+        updateBPM();
+    }
+}
+
+function updateBPM() {
+    // Calculate BPM based on recent beats (last 5 beats)
+    const recentBeats = beats.slice(-5);
+    if (recentBeats.length < 2) return;
+
+    const intervals = [];
+    for (let i = 1; i < recentBeats.length; i++) {
+        intervals.push(recentBeats[i].t - recentBeats[i-1].t);
+    }
+    
+    // Median interval
+    intervals.sort((a, b) => a - b);
+    const median = intervals[Math.floor(intervals.length / 2)];
+    const bpm = 60000 / median;
+    
+    bpmDisplay.textContent = `BPM: ${bpm.toFixed(1)}`;
+}
+
+const pose = new Pose({locateFile: (file) => {
+  return `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`;
+}});
+pose.setOptions({
+  modelComplexity: 1,
+  smoothLandmarks: true,
+  enableSegmentation: false,
+  minDetectionConfidence: 0.5,
+  minTrackingConfidence: 0.5
+});
+pose.onResults(onResults);
+
+const camera = new Camera(videoElement, {
+  onFrame: async () => {
+    await pose.send({image: videoElement});
+  },
+  width: 640,
+  height: 480
+});
+camera.start();
+</script>
+
+</body>
+</html>
